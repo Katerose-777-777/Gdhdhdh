@@ -1,0 +1,155 @@
+import os
+import logging
+import asyncio
+from aiogram import Bot, Dispatcher, types, executor
+from aiogram.contrib.fsm_storage.memory import MemoryStorage
+from aiogram.dispatcher import FSMContext
+from aiogram.dispatcher.filters.state import State, StatesGroup
+from dotenv import load_dotenv
+
+# Инициализация окружения
+load_dotenv()
+
+# Настройка логирования
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# Проверка токена
+API_TOKEN = os.getenv("API_TOKEN")
+if not API_TOKEN:
+    logger.error("Токен бота не найден в .env!")
+    exit(1)
+
+# Инициализация бота
+bot = Bot(token=API_TOKEN)
+storage = MemoryStorage()
+dp = Dispatcher(bot, storage=storage)
+
+class GameState(StatesGroup):
+    active = State()
+
+class GameSession:
+    def __init__(self):
+        self.used_words = set()
+        self.last_word = None
+        self.current_player = None
+        self.players = []
+        self.timer = None
+        self.last_warning = False
+
+games = {}
+
+async def cancel_timer(chat_id: int):
+    if chat_id in games and games[chat_id].timer:
+        games[chat_id].timer.cancel()
+
+async def end_turn(chat_id: int):
+    try:
+        await asyncio.sleep(30)
+        if chat_id in games and not games[chat_id].last_warning:
+            session = games[chat_id]
+            await bot.send_message(
+                chat_id,
+                f"⏰ Время вышло! Игра завершена.\n"
+                f"Последнее слово: {session.last_word.capitalize()}\n"
+                f"Всего слов: {len(session.used_words)}\n"
+                f"Новая игра: /start_game"
+            )
+            del games[chat_id]
+    except Exception as e:
+        logger.error(f"Ошибка в end_turn: {e}")
+
+async def warn_10_seconds(chat_id: int):
+    await asyncio.sleep(20)
+    if chat_id in games:
+        games[chat_id].last_warning = True
+        await bot.send_message(chat_id, "⏱ Осталось 10 секунд!")
+
+@dp.message_handler(commands=['start_game'], chat_type=['group', 'supergroup'])
+async def cmd_start_game(message: types.Message):
+    chat_id = message.chat.id
+    if chat_id in games:
+        await message.reply("Игра уже начата! Используйте /stop_game для сброса")
+        return
+
+    games[chat_id] = GameSession()
+    games[chat_id].timer = asyncio.create_task(end_turn(chat_id))
+    
+    await GameState.active.set()
+    await message.answer(
+        "🎮 <b>Игра в слова началась!</b>\n\n"
+        "📌 <b>Правила:</b>\n"
+        "1. Первый игрок пишет любое слово\n"
+        "2. Следующий игрок продолжает на последнюю букву\n"
+        "3. На ход - 30 секунд\n"
+        "4. Повторять слова нельзя!\n\n"
+        "❌ Завершить игру: /stop_game\n"
+        "⏳ Таймер запущен!",
+        parse_mode='HTML'
+    )
+
+@dp.message_handler(commands=['stop_game'], state='*', chat_type=['group', 'supergroup'])
+async def cmd_stop_game(message: types.Message, state: FSMContext):
+    chat_id = message.chat.id
+    await cancel_timer(chat_id)
+    if chat_id in games:
+        del games[chat_id]
+    await state.finish()
+    await message.answer("🛑 Игра остановлена. Новая игра: /start_game")
+
+@dp.message_handler(state=GameState.active, chat_type=['group', 'supergroup'])
+async def process_word(message: types.Message, state: FSMContext):
+    chat_id = message.chat.id
+    if chat_id not in games:
+        return
+
+    session = games[chat_id]
+    user_word = message.text.lower().strip()
+
+    # Валидация слова
+    if not user_word.isalpha() or len(user_word) < 2:
+        await message.reply("❌ Слово должно содержать только буквы (минимум 2 символа)!")
+        return
+
+    if user_word in session.used_words:
+        await message.reply("🔄 Это слово уже использовалось!")
+        return
+
+    if session.last_word and user_word[0] != session.last_word[-1]:
+        await message.reply(f"🔡 Слово должно начинаться на '{session.last_word[-1]}'!")
+        return
+
+    # Обновление таймера
+    await cancel_timer(chat_id)
+    session.timer = asyncio.create_task(end_turn(chat_id))
+    asyncio.create_task(warn_10_seconds(chat_id))
+
+    # Обновление состояния игры
+    session.used_words.add(user_word)
+    session.last_word = user_word
+    session.current_player = message.from_user.id
+    session.last_warning = False
+    
+    if message.from_user.id not in session.players:
+        session.players.append(message.from_user.id)
+
+    # Отправка ответа
+    await message.answer(
+        f"✅ <b>{message.from_user.first_name}</b> говорит: <i>{user_word.capitalize()}</i>\n"
+        f"➡️ Следующее слово на: <b>'{user_word[-1]}'</b>\n"
+        f"👥 Игроков: {len(session.players)} | 📊 Слов: {len(session.used_words)}\n"
+        f"⏱ У вас 30 секунд!",
+        parse_mode='HTML'
+    )
+
+if __name__ == '__main__':
+    try:
+        logger.info("Бот запускается...")
+        executor.start_polling(dp, skip_updates=True)
+    except Exception as e:
+        logger.error(f"Ошибка при запуске бота: {e}")
+    finally:
+        logger.info("Бот остановлен")
